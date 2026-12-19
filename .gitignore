@@ -1,0 +1,19 @@
+# Terraform state and caches
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+
+# SSH keys and local secrets
+*.pem
+*.id_rsa
+*.key
+.env
+.env.*
+
+# Logs & Temporary files
+*.log
+.DS_Store
+tests/*.tmp

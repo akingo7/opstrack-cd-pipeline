@@ -1,0 +1,136 @@
+name: OpsTrack Zero-Touch Continuous Deployment
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ----------------------------------------------------------------------------
+  # Stage 1: Pre-Flight Verification, Linting & Infrastructure Validation
+  # ----------------------------------------------------------------------------
+  quality-and-test:
+    name: Pre-Flight Quality Gate & Linting
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set verification script permissions
+        run: chmod +x tests/verify_app.sh scripts/deploy.sh
+
+      - name: Execute Pre-Flight Quality Gate
+        run: sh tests/verify_app.sh
+
+      - name: Setup Terraform CLI
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.0"
+
+      - name: Validate Infrastructure as Code Syntax
+        run: |
+          terraform -chdir=iac fmt -check
+          terraform -chdir=iac init -backend=false
+          terraform -chdir=iac validate
+
+  # ----------------------------------------------------------------------------
+  # Stage 2: Build & Publish Container Image (Tagged with Git Commit SHA)
+  # ----------------------------------------------------------------------------
+  build-and-push:
+    name: Build & Publish Container Image
+    needs: quality-and-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract Release Metadata
+        id: meta
+        run: |
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+          BUILD_TIME=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "timestamp=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and Push Docker Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/opstrack:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/opstrack:sha-${{ steps.meta.outputs.short_sha }}
+          build-args: |
+            GIT_COMMIT_SHA=sha-${{ steps.meta.outputs.short_sha }}
+            BUILD_TIMESTAMP=${{ steps.meta.outputs.timestamp }}
+
+  # ----------------------------------------------------------------------------
+  # Stage 3: Zero-Touch Continuous Deployment to Live AWS Host
+  # ----------------------------------------------------------------------------
+  deploy-to-aws:
+    name: Zero-Touch Continuous Deployment to AWS
+    needs: build-and-push
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Sync Deployment Script to AWS Production Host
+        uses: appleboy/scp-action@master
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USERNAME }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          source: "scripts/deploy.sh"
+          target: "/opt/opstrack/"
+          strip_components: 1
+
+      - name: Execute Self-Healing Deployment on AWS Host
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USERNAME }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            chmod +x /opt/opstrack/deploy.sh
+            /opt/opstrack/deploy.sh sha-${{ needs.build-and-push.outputs.short_sha }} ${{ secrets.DOCKERHUB_USERNAME }}
+
+      - name: Post-Deployment Smoke Test
+        run: |
+          echo "Probing production health endpoint at http://${{ secrets.EC2_HOST }}/telemetry.json..."
+          curl --fail --retry 5 --retry-delay 3 --connect-timeout 5 "http://${{ secrets.EC2_HOST }}/telemetry.json"
+
+      - name: Send ChatOps Notification
+        if: always()
+        run: |
+          if [ -n "${{ secrets.WEBHOOK_URL }}" ]; then
+            STATUS="${{ job.status }}"
+            curl -s -H "Content-Type: application/json" -X POST \
+              -d "{\"content\":\"🚀 **OpsTrack Deployment Update**\n**Status:** ${STATUS}\n**Release:** \`sha-${{ needs.build-and-push.outputs.short_sha }}\`\n**Live URL:** http://${{ secrets.EC2_HOST }}\"}" \
+              "${{ secrets.WEBHOOK_URL }}" || true
+          else
+            echo "No WEBHOOK_URL configured, skipping ChatOps notification."
+          fi
